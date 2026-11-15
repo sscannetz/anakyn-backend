@@ -24,6 +24,11 @@ async function getSummary(req, res) {
   const inRange = (col) => useRange
     ? `${col} >= $1::date AND ${col} < ($2::date + interval '1 day')`
     : `${col} >= now() - $1::interval`;
+  // ช่วงก่อนหน้าที่ยาวเท่ากัน (ใช้คิด % เทียบช่วงก่อน)
+  //   ช่วงวันที่เอง 1–30 ก.ย. (30 วัน) → 2–31 ส.ค. · ย้อนหลัง 1 เดือน → 2 เดือนก่อน ถึง 1 เดือนก่อน
+  const inPrev = (col) => useRange
+    ? `${col} >= ($1::date - ($2::date - $1::date + 1)) AND ${col} < $1::date`
+    : `${col} >= now() - 2 * $1::interval AND ${col} < now() - $1::interval`;
 
   // ── ยอดที่ใช้คิดกำไร ─────────────────────────────────────────
   // line_net     = ราคาหลังหักส่วนลดที่ปันลงรายชิ้นแล้ว (ถ้าไม่ปัน กำไรจะเกินจริง)
@@ -147,6 +152,54 @@ async function getSummary(req, res) {
        ORDER BY d.day ASC`
     );
 
+    // ── ส่วนเพิ่มสำหรับหน้าสรุปแบบใหม่ (ยิงพร้อมกัน) ──
+    const [prevSales, prevProfit, growthQ, monthlyChart] = await Promise.all([
+      // ยอดช่วงก่อนหน้า → % เทียบช่วงก่อน
+      pool.query(
+        `SELECT COALESCE(SUM(total),0) AS total_sales, COUNT(*) AS order_count,
+                COALESCE(SUM(vat_amount),0) AS vat_collected
+         FROM sales WHERE ${inPrev("sold_at")} AND status = 'completed'`,
+        params
+      ),
+      pool.query(
+        `SELECT COALESCE(SUM(${NET} - ${COST} * si.qty), 0) AS profit
+         FROM sale_items si
+         LEFT JOIN products p ON p.id = si.product_id
+         JOIN sales s ON s.id = si.sale_id
+         WHERE ${inPrev("s.sold_at")} AND s.status = 'completed'`,
+        params
+      ),
+      // เติบโต 3/6/12 เดือน = ยอด N เดือนล่าสุด เทียบ N เดือนก่อนหน้านั้น (ไม่ขึ้นกับช่วงที่เลือก)
+      pool.query(
+        `SELECT
+           COALESCE(SUM(total) FILTER (WHERE sold_at >= now() - interval '3 months'), 0)  AS c3,
+           COALESCE(SUM(total) FILTER (WHERE sold_at >= now() - interval '6 months'
+                                         AND sold_at <  now() - interval '3 months'), 0)  AS p3,
+           COALESCE(SUM(total) FILTER (WHERE sold_at >= now() - interval '6 months'), 0)  AS c6,
+           COALESCE(SUM(total) FILTER (WHERE sold_at >= now() - interval '12 months'
+                                         AND sold_at <  now() - interval '6 months'), 0)  AS p6,
+           COALESCE(SUM(total) FILTER (WHERE sold_at >= now() - interval '12 months'), 0) AS c12,
+           COALESCE(SUM(total) FILTER (WHERE sold_at >= now() - interval '24 months'
+                                         AND sold_at <  now() - interval '12 months'), 0) AS p12
+         FROM sales
+         WHERE status = 'completed' AND sold_at >= now() - interval '24 months'`
+      ),
+      // ยอดขายรายเดือน 12 เดือนล่าสุด (รวมเดือนนี้) — เติมเดือนที่ไม่มียอดด้วย 0 ให้ครบ 12 แท่ง
+      pool.query(
+        `SELECT to_char(m.month, 'YYYY-MM') AS month, COALESCE(SUM(s.total), 0) AS total
+         FROM generate_series(
+                date_trunc('month', now()) - interval '11 months',
+                date_trunc('month', now()),
+                interval '1 month'
+              ) AS m(month)
+         LEFT JOIN sales s
+                ON date_trunc('month', s.sold_at) = m.month AND s.status = 'completed'
+         GROUP BY m.month
+         ORDER BY m.month ASC`
+      ),
+    ]);
+    const g = growthQ.rows[0];
+
     res.json({
       period: useRange ? "range" : period,
       from: useRange ? from : null,
@@ -175,6 +228,19 @@ async function getSummary(req, res) {
       })),
       payment_breakdown: paymentTotals,
       daily_chart: dailyChart.rows.map(r => ({ day: r.day, total: Number(r.total) })),
+      // ช่วงก่อนหน้าที่ยาวเท่ากัน — หน้าแอปเอาไปคิด % เอง
+      prev: {
+        total_sales: Number(prevSales.rows[0].total_sales),
+        order_count: Number(prevSales.rows[0].order_count),
+        vat_collected: Number(prevSales.rows[0].vat_collected),
+        estimated_profit: Number(prevProfit.rows[0].profit),
+      },
+      growth: {
+        m3:  { cur: Number(g.c3),  prev: Number(g.p3) },
+        m6:  { cur: Number(g.c6),  prev: Number(g.p6) },
+        m12: { cur: Number(g.c12), prev: Number(g.p12) },
+      },
+      monthly_chart: monthlyChart.rows.map(r => ({ month: r.month, total: Number(r.total) })),
     });
   } catch (err) {
     console.error(err);
