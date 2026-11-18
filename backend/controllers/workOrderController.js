@@ -380,21 +380,51 @@ async function deleteWorkOrder(req, res) {
   }
 }
 
-// ── รหัสสินค้าในสต๊อก ANAKYN#0029 — รันต่อจากเลขล่าสุดในตาราง products ──
-async function nextProductSku() {
-  const { rows } = await pool.query(
-    `SELECT sku FROM products WHERE sku LIKE 'ANAKYN#%'
-      ORDER BY NULLIF(regexp_replace(sku, '\\D', '', 'g'), '')::bigint DESC NULLS LAST LIMIT 1`
-  );
-  let seq = 1;
-  if (rows[0]) seq = (parseInt(String(rows[0].sku).replace(/\D/g, ""), 10) || 0) + 1;
-  return `ANAKYN#${String(seq).padStart(4, "0")}`;
+// ── รหัสสินค้าในสต๊อก — คำนำหน้าตามวัสดุโลหะ เลขนับแยกแต่ละชุด ──
+//   ทอง (9K/14K/18K) และอื่นๆ/ไม่ระบุ → ANAKYN#0480
+//   เงิน (silver)                     → SVAKYN#0001
+//   แพลตตินัม (platinum)              → PLAKYN#0001
+//   เลขถัดไป = เลขสูงสุดของชุดนั้น + 1 · ไม่นับ #9999 (มีแหวนเงินเก่าใช้รหัส ANAKYN#9999 อยู่)
+const SKU_PREFIXES = ["ANAKYN", "SVAKYN", "PLAKYN"];
+function skuPrefixForMetal(metal) {
+  const m = String(metal || "").toLowerCase();
+  if (m === "silver") return "SVAKYN";
+  if (m === "platinum") return "PLAKYN";
+  return "ANAKYN";
 }
 
-// GET /api/work-orders/next-sku — หน้าจอเอาไปเติมให้ตอนกดเพิ่มเข้าสต๊อก
+// { ANAKYN: 480, SVAKYN: 1, PLAKYN: 1 }
+async function nextSkuNumbers() {
+  const { rows } = await pool.query(
+    `SELECT split_part(sku, '#', 1) AS prefix,
+            MAX(NULLIF(regexp_replace(split_part(sku, '#', 2), '\\D', '', 'g'), '')::bigint) AS max_no
+       FROM products
+      WHERE split_part(sku, '#', 1) = ANY($1::text[])
+        AND split_part(sku, '#', 2) ~ '^[0-9]+$'
+        AND split_part(sku, '#', 2)::bigint <> 9999
+      GROUP BY 1`,
+    [SKU_PREFIXES]
+  );
+  const next = Object.fromEntries(SKU_PREFIXES.map((p) => [p, 1]));
+  for (const r of rows) next[r.prefix] = Number(r.max_no || 0) + 1;
+  return next;
+}
+
+async function nextProductSku(metal) {
+  const prefix = skuPrefixForMetal(metal);
+  const next = await nextSkuNumbers();
+  return `${prefix}#${String(next[prefix]).padStart(4, "0")}`;
+}
+
+// GET /api/work-orders/next-sku?metal=silver
+//   sku  = รหัสถัดไปของโลหะที่ส่งมา (ไม่ส่ง = ทอง) — หน้าใบสั่งทำใช้ตอนกดเพิ่มเข้าสต๊อก
+//   next = เลขถัดไปของทุกชุด — หน้าเพิ่มสต๊อกใช้สลับตามแท็บโลหะ
 async function peekNextSku(req, res) {
-  try { res.json({ sku: await nextProductSku() }); }
-  catch (err) { res.status(500).json({ error: "อ่านรหัสสินค้าถัดไปไม่ได้", detail: err.message }); }
+  try {
+    const next = await nextSkuNumbers();
+    const prefix = skuPrefixForMetal(req.query.metal);
+    res.json({ sku: `${prefix}#${String(next[prefix]).padStart(4, "0")}`, next });
+  } catch (err) { res.status(500).json({ error: "อ่านรหัสสินค้าถัดไปไม่ได้", detail: err.message }); }
 }
 
 // ── POST /api/work-orders/:id/items/:itemId/to-stock ──
@@ -421,7 +451,7 @@ async function workItemToStock(req, res) {
     }
 
     // รหัสสินค้าเป็นคนละชุดกับรหัสงาน — ไม่ใส่มาก็รันต่อจากเลขล่าสุดให้
-    const useSku = (sku || "").trim() || (await nextProductSku());
+    const useSku = (sku || "").trim() || (await nextProductSku(it.metal_type));
     if (!useSku) { await client.query("ROLLBACK"); return res.status(400).json({ error: "กรุณาระบุรหัสสินค้า (SKU)" }); }
 
     const stones = typeof it.stones === "string" ? safeJson(it.stones) : (it.stones || []);
