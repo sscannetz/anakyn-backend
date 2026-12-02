@@ -21,6 +21,7 @@ router.use(requireAuth);
 router.use(requireRole("admin", "staff"));   // กัน Partner ดูข้อมูลสมาชิก
 
 router.get("/dashboard", c.dashboard);
+router.get("/consent", c.currentConsent);
 router.get("/audit", admin, c.listAudit);
 
 router.get("/members", c.listMembers);

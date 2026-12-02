@@ -94,7 +94,25 @@ async function getMember(req, res) {
     ]);
     const m2 = await pool.query(
       `SELECT ${MEMBER_COLS} FROM customers c LEFT JOIN crm_tiers t ON t.id = c.crm_tier_id WHERE c.id = $1`, [id]);
-    res.json({ member: m2.rows[0], ledger: ledger.rows, redemptions: reds.rows, wishlist: wish.rows, consents: consents.rows, packages: pkgs.rows });
+    // ความคืบหน้าระดับสมาชิก (หน้า "ระบบสมาชิก" ของพนักงาน) — ใช้สูตรนับยอดเดียวกับ crm_refresh_tier
+    const tp = await pool.query(
+      `SELECT t.level, t.name_th, t.tagline_th, t.benefits, t.valid_days, t.up_spend, t.up_window_days, t.keep_spend, t.keep_window_days,
+              n.name_th AS next_name, d.name_th AS down_name,
+              CASE WHEN t.up_spend IS NULL OR n.name_th IS NULL THEN NULL
+                   ELSE crm_spend_since(c.id, c.crm_tier_ledger_mark,
+                          CASE WHEN t.up_window_days IS NULL THEN NULL ELSE now() - make_interval(days => t.up_window_days) END) END AS up_spent,
+              CASE WHEN t.keep_spend IS NULL OR c.crm_tier_expires_at IS NULL THEN NULL
+                   ELSE (SELECT COALESCE(sum(l.amount_baht), 0) FROM crm_point_ledger l
+                          WHERE l.customer_id = c.id AND l.type IN ('earn','cancel') AND l.amount_baht IS NOT NULL
+                            AND (t.keep_window_days IS NULL OR l.created_at >= c.crm_tier_expires_at - make_interval(days => t.keep_window_days))) END AS keep_spent
+       FROM customers c JOIN crm_tiers t ON t.id = c.crm_tier_id
+       LEFT JOIN LATERAL (SELECT name_th FROM crm_tiers WHERE level > t.level AND is_active ORDER BY level LIMIT 1) n ON TRUE
+       LEFT JOIN crm_tiers d ON d.level = t.down_to_level AND d.is_active
+       WHERE c.id = $1`, [id]);
+    const num = (v) => (v === null || v === undefined ? null : Number(v));
+    const tier = tp.rows[0] ? { ...tp.rows[0], up_spend: num(tp.rows[0].up_spend), keep_spend: num(tp.rows[0].keep_spend),
+      up_spent: num(tp.rows[0].up_spent), keep_spent: num(tp.rows[0].keep_spent) } : null;
+    res.json({ member: m2.rows[0], tier, ledger: ledger.rows, redemptions: reds.rows, wishlist: wish.rows, consents: consents.rows, packages: pkgs.rows });
   } catch (err) { fail(res, err, "ไม่สามารถโหลดข้อมูลสมาชิกได้"); }
 }
 
@@ -581,6 +599,16 @@ async function memberActivity(req, res) {
   } catch (err) { fail(res, err, "ไม่สามารถโหลดกิจกรรมได้"); }
 }
 
+// GET /api/crm/consent — ประกาศความเป็นส่วนตัวฉบับปัจจุบัน (หน้าสมัครสมาชิกเปิดให้ลูกค้าอ่านก่อนยอมรับ)
+async function currentConsent(req, res) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT version, title, content_th, content_en, company_name, contact_phone, contact_email, business_hours, channels, effective_from
+       FROM crm_consent_versions WHERE is_current LIMIT 1`);
+    res.json(rows[0] || null);
+  } catch (err) { fail(res, err, "ไม่สามารถโหลดประกาศความเป็นส่วนตัวได้"); }
+}
+
 // ── ภาพรวม / ประวัติการใช้งาน ───────────────────────────────────
 // GET /api/crm/dashboard?days=30
 async function dashboard(req, res) {
@@ -621,5 +649,5 @@ module.exports = {
   listRewards, createReward, updateReward, redeemReward, useRedemption, cancelRedemption,
   addWish, removeWish, listTiers, updateTier, setTierRewards, runTierMaintenance, getRule, setRule, dashboard, listAudit,
   getWelcome, setWelcome, listPackages, savePackage, openPackage,
-  createQr, listQr, claimQr, cancelQr, listQrTemplates, createQrTemplate, deleteQrTemplate, memberActivity,
+  createQr, listQr, claimQr, cancelQr, listQrTemplates, createQrTemplate, deleteQrTemplate, memberActivity, currentConsent,
 };
