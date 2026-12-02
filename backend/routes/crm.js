@@ -23,6 +23,9 @@ router.use(requireRole("admin", "staff"));   // กัน Partner ดูข้�
 router.get("/dashboard", c.dashboard);
 router.get("/consent", c.currentConsent);
 router.get("/audit", admin, c.listAudit);
+router.get("/followups", c.followups);
+router.get("/reports", admin, c.listReports);
+router.get("/reports/:key", admin, c.runReport);
 
 router.get("/members", c.listMembers);
 router.get("/members/lookup", c.lookupMember);

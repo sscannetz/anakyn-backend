@@ -643,6 +643,113 @@ async function listAudit(req, res) {
   } catch (err) { fail(res, err, "ไม่สามารถโหลดประวัติการใช้งานได้"); }
 }
 
+// ── ติดตามลูกค้า (อ่านอย่างเดียว) ────────────────────────────────
+// GET /api/crm/followups — ใครควรติดต่อ: วันเกิดใน 7 วัน / วันครบรอบเดือนนี้ / ไม่ได้มาเกิน 90 วัน / สิทธิ์หรือระดับใกล้หมดอายุใน 30 วัน
+async function followups(req, res) {
+  const base = `c.id AS customer_id, c.full_name, c.phone, c.member_code, c.marketing_consent, t.name_th AS tier_name`;
+  const from = `FROM customers c LEFT JOIN crm_tiers t ON t.id = c.crm_tier_id`;
+  const live = `c.is_member AND c.member_status = 'active'`;
+  const today = `(now() AT TIME ZONE 'Asia/Bangkok')::date`;
+  try {
+    const q = await pool.query(
+      `SELECT 'birthday' AS kind, ${base}, to_char(c.birth_date, 'MM-DD') AS at, NULL::text AS detail ${from}
+         WHERE ${live} AND c.birth_date IS NOT NULL
+           AND EXISTS (SELECT 1 FROM generate_series(0, 6) g WHERE to_char(${today} + g, 'MM-DD') = to_char(c.birth_date, 'MM-DD'))
+       UNION ALL
+       SELECT 'anniversary', ${base}, lpad(c.anniversary_month::text, 2, '0') || '-' || lpad(c.anniversary_day::text, 2, '0'), NULL ${from}
+         WHERE ${live} AND c.anniversary_month = extract(month FROM ${today})::int AND c.anniversary_day IS NOT NULL
+       UNION ALL
+       SELECT 'inactive', ${base}, to_char(COALESCE(c.crm_last_visit_at, c.member_since) AT TIME ZONE 'Asia/Bangkok', 'YYYY-MM-DD'),
+              (${today} - (COALESCE(c.crm_last_visit_at, c.member_since) AT TIME ZONE 'Asia/Bangkok')::date)::text ${from}
+         WHERE ${live} AND COALESCE(c.crm_last_visit_at, c.member_since) < now() - interval '90 days'
+       UNION ALL
+       SELECT 'expiring', ${base}, to_char(r.expires_at AT TIME ZONE 'Asia/Bangkok', 'YYYY-MM-DD'), w.name_th
+         FROM crm_redemptions r JOIN crm_rewards w ON w.id = r.reward_id JOIN customers c ON c.id = r.customer_id LEFT JOIN crm_tiers t ON t.id = c.crm_tier_id
+         WHERE ${live} AND r.status = 'issued' AND r.expires_at > now() AND r.expires_at <= now() + interval '30 days'
+       UNION ALL
+       SELECT 'tier', ${base}, to_char(c.crm_tier_expires_at AT TIME ZONE 'Asia/Bangkok', 'YYYY-MM-DD'), t.name_th ${from}
+         WHERE ${live} AND c.crm_tier_expires_at > now() AND c.crm_tier_expires_at <= now() + interval '30 days'
+       ORDER BY 1, 8 LIMIT 500`);
+    res.json(q.rows);
+  } catch (err) { fail(res, err, "ไม่สามารถโหลดรายการติดตามลูกค้าได้"); }
+}
+
+// ── รายงาน CRM (แอดมิน · อ่านอย่างเดียว) ─────────────────────────
+// แต่ละรายงานคืน { columns: [[key, หัวตาราง]], rows } หน้าเว็บวาดตารางและส่งออก CSV จากชุดเดียวกัน
+const DAY = `to_char(x.d, 'YYYY-MM-DD')`;
+const TH = (col) => `(${col} AT TIME ZONE 'Asia/Bangkok')::date`;
+const REPORTS = {
+  members: {
+    title: "สมาชิกใหม่รายวัน", desc: "จำนวนคนสมัครในแต่ละวัน", ranged: true,
+    columns: [["day", "วันที่"], ["new_members", "สมัครใหม่ (คน)"]],
+    sql: `SELECT ${DAY} AS day, count(*)::int AS new_members FROM (SELECT ${TH("member_since")} AS d FROM customers WHERE is_member AND member_since >= now() - make_interval(days => $1)) x GROUP BY x.d ORDER BY x.d DESC`,
+  },
+  points: {
+    title: "แต้มที่แจกและที่ถูกใช้", desc: "รวมรายวัน แยกแต้มเข้า / แต้มออก", ranged: true,
+    columns: [["day", "วันที่"], ["given", "แต้มที่ให้"], ["used", "แต้มที่ถูกใช้/หัก"], ["entries", "จำนวนรายการ"]],
+    sql: `SELECT ${DAY} AS day, COALESCE(sum(x.points) FILTER (WHERE x.points > 0), 0)::int AS given, COALESCE(-sum(x.points) FILTER (WHERE x.points < 0), 0)::int AS used, count(*)::int AS entries
+          FROM (SELECT ${TH("created_at")} AS d, points FROM crm_point_ledger WHERE created_at >= now() - make_interval(days => $1)) x GROUP BY x.d ORDER BY x.d DESC`,
+  },
+  redemptions: {
+    title: "การแลกและใช้สิทธิพิเศษ", desc: "แยกตามรายการสิทธิพิเศษ", ranged: true,
+    columns: [["name_th", "สิทธิพิเศษ"], ["issued", "ออกสิทธิ์ (ครั้ง)"], ["used", "ใช้ครบแล้ว"], ["cancelled", "ยกเลิก"], ["points_spent", "แต้มที่ใช้แลก"]],
+    sql: `SELECT w.name_th, count(*)::int AS issued, count(*) FILTER (WHERE r.status = 'used')::int AS used, count(*) FILTER (WHERE r.status = 'cancelled')::int AS cancelled,
+                 COALESCE(sum(r.points_spent) FILTER (WHERE r.status <> 'cancelled'), 0)::int AS points_spent
+          FROM crm_redemptions r JOIN crm_rewards w ON w.id = r.reward_id WHERE r.issued_at >= now() - make_interval(days => $1) GROUP BY w.id ORDER BY issued DESC, w.name_th`,
+  },
+  tiers: {
+    title: "ลูกค้าตามระดับและความถี่", desc: "ใครยังมาอยู่ ใครหายไป (นับจากวันที่มาครั้งล่าสุด)",
+    columns: [["name_th", "ระดับ"], ["members", "สมาชิก"], ["d30", "มาใน 30 วัน"], ["d90", "31–90 วัน"], ["gone", "เกิน 90 วัน"], ["never", "ยังไม่เคยซื้อ"], ["spend", "ยอดซื้อสะสมรวม"]],
+    sql: `SELECT t.name_th, count(c.id)::int AS members,
+                 count(c.id) FILTER (WHERE c.crm_last_visit_at >= now() - interval '30 days')::int AS d30,
+                 count(c.id) FILTER (WHERE c.crm_last_visit_at < now() - interval '30 days' AND c.crm_last_visit_at >= now() - interval '90 days')::int AS d90,
+                 count(c.id) FILTER (WHERE c.crm_last_visit_at < now() - interval '90 days')::int AS gone,
+                 count(c.id) FILTER (WHERE c.crm_last_visit_at IS NULL)::int AS never,
+                 COALESCE(sum(c.crm_total_spend), 0)::float AS spend
+          FROM crm_tiers t LEFT JOIN customers c ON c.crm_tier_id = t.id AND c.is_member GROUP BY t.id ORDER BY t.level`,
+  },
+  packages: {
+    title: "แพ็กเกจที่เปิดและคงเหลือ", desc: "จำนวนที่เปิด และสิทธิ์ในแพ็กเกจที่ยังไม่ได้ใช้",
+    columns: [["name_th", "แพ็กเกจ"], ["opened", "เปิดแล้ว (ครั้ง)"], ["rights_total", "สิทธิ์ทั้งหมด"], ["rights_used", "ใช้ไปแล้ว"], ["rights_left", "คงเหลือ"]],
+    sql: `SELECT k.name_th, (SELECT count(*)::int FROM crm_member_packages mp WHERE mp.package_id = k.id) AS opened,
+                 COALESCE(sum(r.qty_total), 0)::int AS rights_total, COALESCE(sum(r.qty_used), 0)::int AS rights_used, COALESCE(sum(r.qty_total - r.qty_used), 0)::int AS rights_left
+          FROM crm_packages k LEFT JOIN crm_member_packages mp ON mp.package_id = k.id LEFT JOIN crm_redemptions r ON r.member_package_id = mp.id AND r.status <> 'cancelled' AND r.qty_total < 999
+          GROUP BY k.id ORDER BY k.id`,
+  },
+  tier_history: {
+    title: "ประวัติการเปลี่ยนระดับ", desc: "ใครขึ้น / ลดระดับเมื่อไร", ranged: true,
+    columns: [["at", "วันที่"], ["full_name", "สมาชิก"], ["member_code", "รหัส"], ["from_name", "จากระดับ"], ["to_name", "เป็นระดับ"], ["reason", "เหตุผล"]],
+    sql: `SELECT to_char(h.created_at AT TIME ZONE 'Asia/Bangkok', 'YYYY-MM-DD HH24:MI') AS at, c.full_name, c.member_code, f.name_th AS from_name, t.name_th AS to_name, h.reason
+          FROM crm_tier_history h JOIN customers c ON c.id = h.customer_id LEFT JOIN crm_tiers f ON f.id = h.from_tier_id LEFT JOIN crm_tiers t ON t.id = h.to_tier_id
+          WHERE h.created_at >= now() - make_interval(days => $1) ORDER BY h.id DESC LIMIT 1000`,
+  },
+  consents: {
+    title: "ประกาศ PDPA แต่ละเวอร์ชัน", desc: "จำนวนสมาชิกที่รับทราบในแต่ละเวอร์ชัน",
+    columns: [["version", "เวอร์ชัน"], ["effective", "ใช้ตั้งแต่"], ["accepted", "รับทราบ (คน)"], ["marketing", "ยินยอมรับข่าวสาร (คน)"], ["current", "สถานะ"]],
+    sql: `SELECT v.version, to_char(v.effective_from AT TIME ZONE 'Asia/Bangkok', 'YYYY-MM-DD') AS effective,
+                 (SELECT count(DISTINCT s.customer_id)::int FROM crm_consents s WHERE s.version = v.version AND s.kind = 'terms' AND s.granted) AS accepted,
+                 (SELECT count(DISTINCT s.customer_id)::int FROM crm_consents s WHERE s.version = v.version AND s.kind = 'marketing' AND s.granted) AS marketing,
+                 CASE WHEN v.is_current THEN 'ใช้งานอยู่' ELSE 'เลิกใช้' END AS current
+          FROM crm_consent_versions v ORDER BY v.effective_from DESC, v.version DESC`,
+  },
+};
+
+// GET /api/crm/reports — รายชื่อรายงาน
+function listReports(req, res) {
+  res.json(Object.entries(REPORTS).map(([key, r]) => ({ key, title: r.title, desc: r.desc, ranged: !!r.ranged })));
+}
+
+// GET /api/crm/reports/:key?days=30
+async function runReport(req, res) {
+  const r = Object.prototype.hasOwnProperty.call(REPORTS, req.params.key) ? REPORTS[req.params.key] : null;
+  if (!r) return res.status(404).json({ error: "ไม่พบรายงานนี้" });
+  const days = Math.min(Math.max(toInt(req.query.days, 30), 1), 366);
+  try {
+    const { rows } = await pool.query(r.sql, r.ranged ? [days] : []);
+    res.json({ key: req.params.key, title: r.title, ranged: !!r.ranged, days: r.ranged ? days : null, columns: r.columns, rows });
+  } catch (err) { fail(res, err, "ไม่สามารถโหลดรายงานได้"); }
+}
+
 module.exports = {
   listMembers, lookupMember, getMember, registerMember, updateMember, setMemberStatus,
   earnPoints, adjustPoints, cancelLedger,
@@ -650,4 +757,5 @@ module.exports = {
   addWish, removeWish, listTiers, updateTier, setTierRewards, runTierMaintenance, getRule, setRule, dashboard, listAudit,
   getWelcome, setWelcome, listPackages, savePackage, openPackage,
   createQr, listQr, claimQr, cancelQr, listQrTemplates, createQrTemplate, deleteQrTemplate, memberActivity, currentConsent,
+  followups, listReports, runReport,
 };
