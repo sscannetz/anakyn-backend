@@ -622,13 +622,23 @@ async function dashboard(req, res) {
               (SELECT COALESCE(sum(points),0)::int FROM crm_point_ledger WHERE points > 0 AND created_at >= now() - make_interval(days => $1)) AS points_given,
               (SELECT COALESCE(-sum(points),0)::int FROM crm_point_ledger WHERE type = 'redeem' AND created_at >= now() - make_interval(days => $1)) AS points_redeemed,
               (SELECT count(*)::int FROM crm_point_ledger WHERE type = 'earn' AND created_at >= now() - make_interval(days => $1)) AS earn_count,
-              (SELECT COALESCE(sum(crm_points_earned - crm_points_used),0)::int FROM customers WHERE is_member) AS points_outstanding`, [days]);
+              (SELECT COALESCE(sum(crm_points_earned - crm_points_used),0)::int FROM customers WHERE is_member) AS points_outstanding,
+              (SELECT COALESCE(sum(amount_baht),0)::float FROM crm_point_ledger WHERE type = 'earn' AND created_at >= now() - make_interval(days => $1)) AS earn_amount,
+              (SELECT count(*)::int FROM crm_point_ledger WHERE type = 'redeem' AND created_at >= now() - make_interval(days => $1)) AS redeem_count,
+              (SELECT count(*)::int FROM customers WHERE is_member AND gender = 'female') AS gender_female,
+              (SELECT count(*)::int FROM customers WHERE is_member AND gender = 'male') AS gender_male,
+              (SELECT count(DISTINCT s.customer_id)::int FROM crm_consents s JOIN customers c ON c.id = s.customer_id AND c.is_member WHERE s.kind = 'terms' AND s.granted) AS terms_ok`, [days]);
+    // แต้มที่แจกย้อนหลัง 4 ช่วง ช่วงละ 7 วัน (ช่วงสุดท้ายจบวันนี้) — ใช้วาดกราฟในหน้าภาพรวม
+    const weekly = await pool.query(
+      `SELECT to_char(w.s AT TIME ZONE 'Asia/Bangkok', 'YYYY-MM-DD') AS week_start,
+              COALESCE((SELECT sum(l.points) FROM crm_point_ledger l WHERE l.points > 0 AND l.created_at >= w.s AND l.created_at < w.s + interval '7 days'), 0)::int AS points
+       FROM generate_series(date_trunc('day', now()) - interval '27 days', date_trunc('day', now()) - interval '6 days', interval '7 days') AS w(s) ORDER BY w.s`);
     const tiers = await pool.query(
       `SELECT t.level, t.name_th, count(c.id)::int AS members FROM crm_tiers t LEFT JOIN customers c ON c.crm_tier_id = t.id AND c.is_member GROUP BY t.id ORDER BY t.level`);
     const top = await pool.query(
       `SELECT c.id, c.full_name, c.crm_total_spend, t.name_th AS tier_name FROM customers c LEFT JOIN crm_tiers t ON t.id = c.crm_tier_id
        WHERE c.is_member ORDER BY c.crm_total_spend DESC LIMIT 10`);
-    res.json({ days, ...q.rows[0], tiers: tiers.rows, top_spenders: top.rows });
+    res.json({ days, ...q.rows[0], tiers: tiers.rows, top_spenders: top.rows, weekly: weekly.rows });
   } catch (err) { fail(res, err, "ไม่สามารถโหลดภาพรวมได้"); }
 }
 
