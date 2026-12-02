@@ -760,6 +760,55 @@ async function runReport(req, res) {
   } catch (err) { fail(res, err, "ไม่สามารถโหลดรายงานได้"); }
 }
 
+// ── ประวัติการแลกสิทธิพิเศษ ทีละรายการ (แอดมิน · อ่านอย่างเดียว) ──────────
+// GET /api/crm/redemptions?page=&status=issued|used|cancelled|expired   — ไม่ส่งโค้ดของสิทธิ์ออกไป
+async function listRedemptions(req, res) {
+  const page = Math.max(toInt(req.query.page, 1), 1);
+  const status = String(req.query.status || "");
+  if (status && !["issued", "used", "cancelled", "expired"].includes(status)) return res.status(400).json({ error: "สถานะไม่ถูกต้อง" });
+  // สิทธิ์ที่ยังไม่ใช้แต่เลยวันหมดอายุแล้ว = หมดอายุ (เหมือนที่หน้าลูกค้าแสดง)
+  const SHOW = `CASE WHEN r.status = 'issued' AND r.expires_at IS NOT NULL AND r.expires_at <= now() THEN 'expired' ELSE r.status END`;
+  const where = status ? `WHERE ${SHOW} = $1` : ""; const args = status ? [status] : [];
+  try {
+    const total = await pool.query(`SELECT count(*)::int AS n FROM crm_redemptions r ${where}`, args);
+    const { rows } = await pool.query(
+      `SELECT r.id, ${SHOW} AS status, r.source, r.points_spent, r.issued_at, r.expires_at, r.used_at, r.qty_total, r.qty_used,
+              c.id AS customer_id, c.full_name, c.member_code, w.name_th, w.kind, u.full_name AS by_name
+       FROM crm_redemptions r JOIN customers c ON c.id = r.customer_id JOIN crm_rewards w ON w.id = r.reward_id LEFT JOIN users u ON u.id = r.issued_by
+       ${where} ORDER BY r.id DESC LIMIT 50 OFFSET $${args.length + 1}`, [...args, (page - 1) * 50]);
+    res.json({ total: total.rows[0].n, page, limit: 50, rows });
+  } catch (err) { fail(res, err, "ไม่สามารถโหลดประวัติการแลกได้"); }
+}
+
+// ── ข้อมูลสำหรับ "สร้างกราฟเอง" ในหน้ารายงาน (แอดมิน · อ่านอย่างเดียว) ─────
+// GET /api/crm/chart?metric=&group=day|week|month&days=30   — นับตามเวลาไทย · ช่วงที่ไม่มีข้อมูลได้ 0
+// นิยามตัวเลขเดียวกับหน้าภาพรวม (dashboard): แต้มที่แจก = แต้มบวกทุกประเภท · แต้มที่ถูกใช้ = type redeem · ยอดซื้อ = type earn
+const CHART = {
+  new_members: { title: "สมาชิกใหม่", unit: "คน", from: "customers", col: "member_since", agg: "count(*)", cond: "is_member" },
+  points_given: { title: "แต้มที่แจก", unit: "แต้ม", from: "crm_point_ledger", col: "created_at", agg: "sum(points)", cond: "points > 0" },
+  points_used: { title: "แต้มที่ถูกใช้", unit: "แต้ม", from: "crm_point_ledger", col: "created_at", agg: "-sum(points)", cond: "type = 'redeem'" },
+  earn_amount: { title: "ยอดซื้อที่ให้แต้ม", unit: "บาท", from: "crm_point_ledger", col: "created_at", agg: "sum(amount_baht)", cond: "type = 'earn'" },
+};
+const CHART_GROUP = { day: 62, week: 366, month: 366 };   // แบ่งตาม → ดูย้อนหลังได้ไม่เกินกี่วัน (กันกราฟมีแท่งมากเกินไป)
+async function chartSeries(req, res) {
+  const m = Object.prototype.hasOwnProperty.call(CHART, req.query.metric) ? CHART[req.query.metric] : null;
+  const group = String(req.query.group || "week");
+  if (!m) return res.status(400).json({ error: "ไม่พบข้อมูลที่เลือก" });
+  if (!Object.prototype.hasOwnProperty.call(CHART_GROUP, group)) return res.status(400).json({ error: "การแบ่งช่วงไม่ถูกต้อง" });
+  const days = Math.min(Math.max(toInt(req.query.days, 30), 1), 366);
+  if (days > CHART_GROUP[group]) return res.status(400).json({ error: `แบ่งรายวันดูย้อนหลังได้ไม่เกิน ${CHART_GROUP[group]} วัน` });
+  const step = `interval '1 ${group}'`; const nowTh = `(now() AT TIME ZONE 'Asia/Bangkok')`;
+  try {
+    const { rows } = await pool.query(
+      `SELECT to_char(b.s, 'YYYY-MM-DD') AS start,
+              COALESCE((SELECT ${m.agg} FROM ${m.from} WHERE ${m.cond} AND ${m.col} >= b.s AT TIME ZONE 'Asia/Bangkok'
+                         AND ${m.col} < (b.s + ${step}) AT TIME ZONE 'Asia/Bangkok'), 0)::float AS value
+       FROM generate_series(date_trunc('${group}', ${nowTh} - make_interval(days => $1::int - 1)), date_trunc('${group}', ${nowTh}), ${step}) AS b(s)
+       ORDER BY b.s`, [days]);
+    res.json({ metric: req.query.metric, title: m.title, unit: m.unit, group, days, rows });
+  } catch (err) { fail(res, err, "ไม่สามารถโหลดข้อมูลกราฟได้"); }
+}
+
 module.exports = {
   listMembers, lookupMember, getMember, registerMember, updateMember, setMemberStatus,
   earnPoints, adjustPoints, cancelLedger,
@@ -767,5 +816,5 @@ module.exports = {
   addWish, removeWish, listTiers, updateTier, setTierRewards, runTierMaintenance, getRule, setRule, dashboard, listAudit,
   getWelcome, setWelcome, listPackages, savePackage, openPackage,
   createQr, listQr, claimQr, cancelQr, listQrTemplates, createQrTemplate, deleteQrTemplate, memberActivity, currentConsent,
-  followups, listReports, runReport,
+  followups, listReports, runReport, listRedemptions, chartSeries,
 };

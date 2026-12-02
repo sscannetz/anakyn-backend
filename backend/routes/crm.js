@@ -26,6 +26,8 @@ router.get("/audit", admin, c.listAudit);
 router.get("/followups", c.followups);
 router.get("/reports", admin, c.listReports);
 router.get("/reports/:key", admin, c.runReport);
+router.get("/chart", admin, c.chartSeries);
+router.get("/redemptions", admin, c.listRedemptions);
 
 router.get("/members", c.listMembers);
 router.get("/members/lookup", c.lookupMember);
