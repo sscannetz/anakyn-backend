@@ -57,6 +57,7 @@ app.use("/api/users",           require("./routes/users"));
 app.use("/api/summary",         require("./routes/summary"));
 app.use("/api/receipts",        require("./routes/receipts"));
 app.use("/api/payments",        require("./routes/payments"));
+app.use("/api/crm",             require("./routes/crm"));        // Anakyn CRM — สมาชิก / แต้ม / สิทธิพิเศษ
 
 app.get("/api/health", (req, res) => res.json({ status: "ok", time: new Date() }));
 

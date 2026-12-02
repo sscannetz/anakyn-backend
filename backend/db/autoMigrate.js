@@ -19,6 +19,11 @@ const pool = require("../config/db");
 
 const AUTO_RUN = [
   "migration_007_work_orders.sql",   // ใบสั่งทำ (work_orders + work_order_items)
+  "migration_crm_001_core.sql",      // Anakyn CRM เฟส 1 (สมาชิก / แต้ม / สิทธิพิเศษ / ระดับ)
+  "migration_crm_002_choco_parity.sql", // Anakyn CRM — กติกาแบบ ChocoCRM (ระดับ ขึ้น/รักษา/ลด, แพ็กเกจ, QR, แต้มต้อนรับ)
+  "migration_crm_003_pdpa_draft.sql",   // Anakyn CRM — ประกาศความเป็นส่วนตัวสำหรับสมาชิก (ร่างฉบับที่ 1)
+  "migration_game_001_players.sql",     // Anakyn Games — โครงตารางผู้เล่น/แต้มเกม (ยังไม่มีโค้ดใช้)
+  "migration_crm_004_security_rls.sql", // เปิด RLS ให้ตาราง CRM/เกม + 5 ตารางเดิม (ต้องอยู่ท้ายสุดของชุดนี้)
 ];
 
 async function autoMigrate() {
